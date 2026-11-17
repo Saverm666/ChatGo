@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   addNativeAttachment, attachmentApiFromRuntime, conversationIdFromUrl,
+  findComposerAttachmentController, composerConversationId,
   findComposerScope, runtimeUrlFromSource,
   hasReactAncestorKey,
   inspectAttachmentRuntime,
@@ -213,4 +214,28 @@ test('bounds DOM traversal and handles a detached editor', () => {
   editor.parentElement = editor
   assert.equal(findComposerScope(editor), null)
   assert.equal(findComposerScope({ parentElement: null }), null)
+})
+
+
+test('uses the committed composer callback and tracks subsequent React commits on a reused host', () => {
+  const state: { current?: object } = {}
+  const oldRoot = { stateNode: state }
+  const newRoot = { stateNode: state }
+  let oldAdds = 0, currentAdds = 0
+  const old = { return: oldRoot, memoizedProps: { conversationId: 'old', selectedTextAttachments: [] as NativeAttachment[],
+    onAddSelectedTextAttachment() { oldAdds++ }, onSelectedTextAttachmentRemove() {} }, alternate: undefined as unknown }
+  const next = { return: newRoot, memoizedProps: { conversationId: 'current', selectedTextAttachments: [{ id: 'kept', text: 'draft' }],
+    onAddSelectedTextAttachment() { currentAdds++ }, onSelectedTextAttachmentRemove() {} }, alternate: old }
+  old.alternate = next
+  state.current = newRoot
+  const host = { __reactFiber$fixture: old }
+  const controller = findComposerAttachmentController(host)!
+  assert.equal(composerConversationId(host), 'current')
+  controller.add('selection')
+  assert.equal(oldAdds, 0)
+  assert.equal(currentAdds, 1)
+  assert.equal(controller.entries()[0].id, 'kept')
+  old.memoizedProps.selectedTextAttachments = [{ id: 'new', text: 'selection' }]
+  state.current = oldRoot
+  assert.equal(controller.entries()[0].id, 'new')
 })

@@ -64,14 +64,14 @@ export function attachChatGptNativeQuote(
       resolve(status)
     }
     const cancel = () => window.postMessage({ source: 'chatgo-content', type: CANCEL_TYPE, id }, window.location.origin)
-    const isCurrent = () => !signal?.aborted && composer.isConnected && window.location.href === pageUrl
+    const isCurrent = () => !signal?.aborted && window.location.href === pageUrl
     const onAbort = () => { cancel(); finish('cancelled') }
     const handleResult = (event: MessageEvent<QuoteResult>) => {
       const result = event.data
       if (
         event.source === window && event.origin === window.location.origin &&
         result?.source === 'chatgo-page' && result.type === RESULT_TYPE && result.id === id
-      ) finish(result.cancelled || !isCurrent() ? 'cancelled' : result.ok ? 'attached' : 'fallback', result.reason)
+      ) finish(result.ok ? 'attached' : result.cancelled || !isCurrent() ? 'cancelled' : 'fallback', result.reason)
     }
     const timer = window.setTimeout(() => {
       cancel()

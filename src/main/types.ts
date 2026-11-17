@@ -63,6 +63,33 @@ export interface BranchPromptDraft {
   createdAt: number
 }
 
+export type ChatGptBranchScope = 'chat' | 'work'
+
+export interface ChatGptBranchSource {
+  conversationId: string
+  scope: ChatGptBranchScope
+  latestNodeId: string
+}
+
+export interface ChatGptBranchLink {
+  source: ChatGptBranchSource
+  targetScope: ChatGptBranchScope
+  targetUrl: string
+  createdAt: number
+  lastUsedAt: number
+}
+
+// ChatGPT 引用任务与通用站点的单份草稿分开存储；成功确认前不会删除。
+export interface ChatGptBranchTask {
+  id: string
+  draft: BranchPromptDraft
+  targetScope: ChatGptBranchScope
+  targetUrl?: string
+  branchUrl: string
+  source?: ChatGptBranchSource
+  status: 'pending' | 'failed'
+}
+
 // 站点适配器选择器
 export interface SiteSelectors {
   messageRoot?: string
@@ -83,6 +110,9 @@ export interface SiteAdapter {
   selectors: SiteSelectors
   // 分支提问：返回该站点新建对话的 URL
   getNewConversationUrl?(url: URL): string
+  findComposer?(document: Document, url: string): HTMLElement | null
+  getBranchSource?(url: string, document: Document): ChatGptBranchSource | null
+  isBranchUnavailable?(document: Document): boolean
 }
 
 // 全局设置

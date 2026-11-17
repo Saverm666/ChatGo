@@ -1,9 +1,18 @@
 // 跨上下文消息通道：content ↔ background
 
 import { isExtensionContextInvalidatedError } from './storage'
+import type { BranchPromptDraft, ChatGptBranchScope, ChatGptBranchSource } from './types'
+
+export type ChatGptBranchMessage =
+  | { type: 'OPEN_CHATGPT_BRANCH'; branchUrl: string; targetScope: ChatGptBranchScope;
+      source: ChatGptBranchSource | null; draft: Omit<BranchPromptDraft, 'sourceTabId' | 'targetTabId'> }
+  | { type: 'PULL_CHATGPT_BRANCH_TASK'; pageUrl: string; retry?: boolean }
+  | { type: 'ACK_CHATGPT_BRANCH_TASK'; id: string; pageUrl: string; status: 'success' | 'failed' | 'unavailable' }
 
 // 消息类型
 export type RuntimeMessage =
+  | import('./diagnostics').DiagnosticMessage
+  | ChatGptBranchMessage
   | { type: 'BRANCH_DIAGNOSTIC'; action: 'start' | 'stop' | 'report' | 'event'; event?: { id: string; stage: string; at: number; duration?: number } }
   | { type: 'OPEN_OPTIONS_PAGE' }
   | {

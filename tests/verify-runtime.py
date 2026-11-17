@@ -9,6 +9,9 @@ from pathlib import Path
 import subprocess
 import tempfile
 from playwright.sync_api import sync_playwright
+from chatgpt_branch_runtime import run_extension
+from diagnostics_runtime import run_diagnostics
+from chatgpt_captured_runtime import run_captured
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -19,7 +22,7 @@ const req = createRequire(path.join(root, 'package.json'));
 const esbuild = createRequire(req.resolve('vite/package.json'))('esbuild');
 const entries = [
  ['src/background/branch-diagnostics.ts', 'window.diagnosticHandler=handleBranchDiagnostic;', 'diagnostic-background'],
- ['src/content/modules/branch.ts', "import {initializeBranchDiagnostics} from './branch-diagnostics';window.branchTest={initDiagnostics:initializeBranchDiagnostics,init:a=>{adapter=a;enabled=true},scan:findNativeSelectionToolbar,consume:consumePendingBranchDraft,openGemini:openGeminiNativeBranch,composer:findComposer,disable:branch.disable};", 'branch'],
+ ['src/content/modules/branch.ts', "import {initializeBranchDiagnostics} from './branch-diagnostics';window.branchTest={initDiagnostics:initializeBranchDiagnostics,init:a=>{adapter=a;enabled=true},scan:findNativeSelectionToolbar,consume:consumePendingBranchDraft,openGemini:openGeminiNativeBranch,composer:findComposer,append:appendTextIntoComposer,startConsumer:()=>startChatGptBranchConsumer({findComposer,append:appendTextIntoComposer,unavailable:()=>adapter?.isBranchUnavailable?.(document)??false}),consumeTasks:consumeChatGptBranchTasks,disable:branch.disable};", 'branch'],
  ['src/content/modules/markdown-copy.ts', 'window.copyTest=markdownCopy;', 'copy'],
  ['src/content/modules/conversation-navigator.ts', 'window.navTest=conversationNavigator;', 'nav'],
  ['src/content/modules/floating-panel.ts', 'window.floatingTest=floatingPanel;', 'floating'],
@@ -40,7 +43,7 @@ const entries = [
 
 
 # 登录态会话页的输入框：容器是 form[data-chatgpt-composer]。
-CHAT_SURFACE_BODY = '<main></main><form data-chatgpt-composer><div contenteditable="true"></div></form>'
+CHAT_SURFACE_BODY = '<main></main><form data-chatgpt-composer><div data-composer-markdown contenteditable="true"></div></form>'
 # 工作分支页（?surface=work）：输入框容器不是 form[data-chatgpt-composer]，
 # 只有 data-composer-markdown 这条精确候选能命中（2026-09 实测形态）。
 WORK_SURFACE_BODY = ('<main></main><div data-chatgpt-composer>'
@@ -406,8 +409,11 @@ def run(browser, output):
             if(scenario==='concurrent-user-quote')setTimeout(()=>store.getState().setTargetedContent({label:'New user quote'}),80);
           });return {response,label:current?.label,hasTransform:typeof current?.createNewCompletionParams==='function'};
         }''', scenario)
-        if scenario in ['new-card', 'reuse-card']:
+        if scenario == 'new-card':
             check(result['response']['ok'] and result['hasTransform'], scenario + ': legacy native preview still succeeds')
+        elif scenario == 'reuse-card':
+            check(not result['response']['ok'] and result['label'] == 'Legacy quoted text' and not result['hasTransform'],
+                  'existing legacy native quote remains unchanged so the new quote can use Markdown append')
         else:
             check(not result['response']['ok'], scenario + ': legacy preview rejects unrelated text/state')
             if scenario == 'concurrent-user-quote':
@@ -429,7 +435,7 @@ def run(browser, output):
             if(scenario==='disable')branchTest.disable();
             if(scenario==='replace-editor')document.querySelector('[contenteditable]').outerHTML='<div contenteditable="true"></div>';
             window.postMessage({source:'chatgo-page',type:'chatgo:attach-native-quote-result',id:e.data.id,
-              ok:scenario==='native'||scenario==='work-native'},location.origin)
+              ok:scenario==='native'||scenario==='native-remount'||scenario==='work-native'},location.origin)
           });
           branchTest.init(adapterTest);await branchTest.consume();
           return {text:document.querySelector('[contenteditable]').textContent,receivedNative};
@@ -440,6 +446,103 @@ def run(browser, output):
         else:
             check(result['text'] == ('> Branch quote' if scenario == 'fallback' else ''),
                   scenario + ': only ordinary native failure fills Markdown fallback')
+        page.close()
+
+    page = new_page(browser, '<main><div data-oai-writing-block-surface><div class="ProseMirror" contenteditable="true">Document</div></div></main>')
+    load(page, output, 'branch', 'adapter')
+    check(page.evaluate('()=>{branchTest.init(adapterTest);return branchTest.composer()===null}'),
+          'ChatGPT waits for the real composer instead of filling a writing block while the page is loading')
+    page.close()
+
+    # Reused destinations append without replacing the draft; ACK failure/retry cannot duplicate a task.
+    for scenario in ['fallback', 'textarea', 'native', 'double-task', 'ack-lost', 'retry', 'disable', 'native-remount', 'native-route-after-success']:
+        body = ('<main></main><textarea id="prompt-textarea">Existing draft</textarea>' if scenario == 'textarea'
+                else '<main></main><form data-chatgpt-composer><span id="existing-card">Old quote</span>'
+                     '<div data-composer-markdown contenteditable="true"><b>Existing draft</b></div></form>')
+        page = new_page(browser, body)
+        load(page, output, 'branch', 'adapter')
+        page.evaluate(r'''scenario=>{
+          const tasks=[{id:'task-1',draft:{text:'> New quote',sourceTurnId:'source-message',createdAt:Date.now(),
+            nativeQuote:{label:'New quote',markdown:'New quote'}}}];
+          if(scenario==='double-task')tasks.push({...tasks[0],id:'task-2'});
+          window.taskState={acks:0,native:0,failed:0,ready:null};const state=taskState;
+          let loseAck=scenario==='ack-lost';let prevent=scenario==='retry';
+          document.addEventListener('beforeinput',e=>{if(prevent){prevent=false;e.preventDefault()}});
+          window.chrome={runtime:{onMessage:{addListener:f=>{state.ready=f},removeListener:()=>{}},sendMessage:async message=>{
+            if(message.type==='PULL_CHATGPT_BRANCH_TASK'){
+              if(message.retry&&tasks[0])tasks[0].status='pending';
+              return {ok:true,data:tasks[0]?structuredClone(tasks[0]):null};
+            }
+            if(message.type==='ACK_CHATGPT_BRANCH_TASK'){
+              if(message.status==='failed'){state.failed++;if(tasks[0])tasks[0].status='failed';return {ok:true}}
+              if(loseAck){loseAck=false;throw new Error('lost ACK')}
+              state.acks++;tasks.shift();return {ok:true};
+            }
+            return {ok:true};
+          }}};
+          window.addEventListener('message',event=>{
+            if(event.data?.type!=='chatgo:attach-native-quote')return;
+            state.native++;
+            if(scenario==='disable')branchTest.disable();
+            if(['native','native-remount','native-route-after-success'].includes(scenario)){
+              if(scenario==='native-remount'){const editor=document.querySelector('[contenteditable]');editor.replaceWith(editor.cloneNode(true))}
+              const card=document.createElement('span');card.id='new-card';card.textContent='New quote';document.querySelector('form').append(card);
+            }
+            window.postMessage({source:'chatgo-page',type:'chatgo:attach-native-quote-result',id:event.data.id,
+              ok:['native','native-remount','native-route-after-success'].includes(scenario)},location.origin);
+            if(scenario==='native-route-after-success')history.replaceState({},'', '/c/formal-destination');
+          });
+          branchTest.init(adapterTest);branchTest.startConsumer();
+        }''', scenario)
+        if scenario == 'ack-lost':
+            page.wait_for_function('taskState.native===1 && document.querySelector("[contenteditable]").textContent.includes("> New quote")')
+            page.wait_for_timeout(100)
+            check(page.evaluate('taskState.failed===0') and page.get_by_role('button', name='重试引用').count() == 0,
+                  'lost acknowledgement does not report successful insertion as failure')
+            page.evaluate('branchTest.consumeTasks()')
+        if scenario == 'retry':
+            page.wait_for_function('taskState.failed===1')
+            before_retry = page.locator('#prompt-textarea' if scenario == 'textarea' else '[contenteditable]').text_content()
+            if scenario == 'retry':
+                check(before_retry == 'Existing draft', 'cancelled append preserves the original draft for retry')
+            page.get_by_role('button', name='重试引用').click()
+        if scenario == 'disable':
+            page.wait_for_function('taskState.failed===1')
+        else:
+            page.wait_for_function('taskState.acks===' + ('2' if scenario == 'double-task' else '1'))
+        result = page.evaluate(r'''()=>({
+          text:document.querySelector('textarea')?.value??document.querySelector('[contenteditable]').textContent,
+          bold:!!document.querySelector('b'),oldCard:document.querySelector('#existing-card')?.textContent,
+          newCard:!!document.querySelector('#new-card'),native:taskState.native})''')
+        expected_count = 2 if scenario == 'double-task' else 0 if scenario in ['native', 'native-remount', 'native-route-after-success', 'disable'] else 1
+        check(result['text'].count('> New quote') == expected_count and result['text'].startswith('Existing draft'),
+              scenario + ': task delivery preserves draft and inserts each requested quote once')
+        if scenario != 'textarea':
+            check(result['bold'] and result['oldCard'] == 'Old quote', scenario + ': existing formatting and attachment stay intact')
+        if scenario == 'ack-lost':
+            check(result['native'] == 1, 'lost acknowledgement retry does not reattach a native quote')
+        page.close()
+
+    # Latest-node identity is independent of selection and content length across all supported shells.
+    for shell, transcript in [
+        ('current', '<section data-turn-key="user-1"><div data-chatgpt-selection-message-id="assistant-1">First</div></section>'),
+        ('legacy', '<article data-testid="conversation-turn-1"><div data-message-author-role="assistant" data-message-id="assistant-1">First</div></article>'),
+        ('octane', '<ol data-conversation-transcript><li data-message-role="assistant" id="assistant-1">First</li></ol>')
+    ]:
+        page = new_page(browser, '<main>' + transcript + '</main>' + CHAT_SURFACE_BODY)
+        load(page, output, 'adapter')
+        result = page.evaluate('''()=>{
+          const first=adapterTest.getBranchSource(location.href,document);
+          const node=document.querySelector('[data-chatgpt-selection-message-id], [data-message-id], li[data-message-role]');
+          node.textContent+=' extended';const same=adapterTest.getBranchSource(location.href,document);
+          if(node.hasAttribute('data-chatgpt-selection-message-id'))node.setAttribute('data-chatgpt-selection-message-id','assistant-2');
+          else if(node.hasAttribute('data-message-id'))node.setAttribute('data-message-id','assistant-2');else node.id='assistant-2';
+          const changed=adapterTest.getBranchSource(location.href,document);
+          const button=document.createElement('button');button.dataset.stopGenerating='';document.body.append(button);
+          return {first,same,changed,generating:adapterTest.getBranchSource(location.href,document)};
+        }''')
+        check(result['first'] and result['first'] == result['same'] and result['first'] != result['changed'] and result['generating'] is None,
+              shell + ': branch matching uses latest message identity and avoids unstable generation')
         page.close()
 
     for scenario in ['concurrent', 'cancel', 'cancel-reenable']:
@@ -465,8 +568,9 @@ def run(browser, output):
     page.evaluate('navTest.enable(adapterTest)')
     page.wait_for_timeout(400)
     result = page.evaluate('''async()=>{
-      const original=document.querySelectorAll.bind(document);let scans=0;
+      const original=document.querySelectorAll.bind(document),root=document.querySelector('main'),rootQuery=root.querySelectorAll.bind(root);let scans=0;
       document.querySelectorAll=s=>{if(s===adapterTest.selectors.messageTurn)scans++;return original(s)};
+      root.querySelectorAll=s=>{if(s===adapterTest.selectors.messageTurn)scans++;return rootQuery(s)};
       for(let i=0;i<12;i++){document.querySelector('[data-chatgpt-selection-message-id] p').firstChild.textContent='Token '+i;await new Promise(r=>setTimeout(r,25))}
       await new Promise(r=>setTimeout(r,180));const streamScans=scans;
       document.querySelector('[data-user-message-bubble]').textContent='Edited question title';
@@ -476,9 +580,9 @@ def run(browser, output):
       document.querySelector('main').insertAdjacentHTML('beforeend','<article data-turn-key="3"><div data-user-message-bubble>Third question</div></article>');
       await new Promise(r=>setTimeout(r,180));const count=shadow.querySelectorAll('.item').length;
       const native=document.createElement('button');native.dataset.tocItemIndex='0';native.textContent='Native navigation';document.body.append(native);
-      await new Promise(r=>setTimeout(r,250));const hidden=!document.querySelector('#chatgo-conversation-navigator');
-      native.remove();await new Promise(r=>setTimeout(r,250));const restored=!!document.querySelector('#chatgo-conversation-navigator');
-      navTest.disable();document.querySelectorAll=original;
+      await new Promise(r=>setTimeout(r,1300));const hidden=!document.querySelector('#chatgo-conversation-navigator');
+      native.remove();await new Promise(r=>setTimeout(r,1300));const restored=!!document.querySelector('#chatgo-conversation-navigator');
+      navTest.disable();document.querySelectorAll=original;root.querySelectorAll=rootQuery;
       return {streamScans,edited,count,hidden,restored};
     }''')
     check(result['streamScans'] == 0, 'streamed assistant text avoids full question rescans')
@@ -521,6 +625,9 @@ if __name__ == '__main__':
             browser = playwright.chromium.launch(headless=True)
             try:
                 run(browser, output)
+                run_captured(browser, output, new_page, load, check)
             finally:
                 browser.close()
+            run_extension(playwright, ROOT, check)
+            run_diagnostics(playwright, ROOT, check)
     print('All runtime regressions passed.')

@@ -42,6 +42,13 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'version mismatch'):
             release_tool.check()
 
+    def test_raw_diagnostics_are_never_packaged(self):
+        directory = self.root / 'dist/chatgo-diagnostics-local-fixture'
+        directory.mkdir()
+        (directory / 'manifest.json').write_text('{"private":"local only"}')
+        with self.assertRaisesRegex(AssertionError, 'Local diagnostic export'):
+            release_tool.check()
+
     def test_stale_notice_is_rejected(self):
         (self.root / 'dist/THIRD_PARTY_NOTICES.txt').write_text('stale')
         with self.assertRaisesRegex(AssertionError, 'Stale notice'):

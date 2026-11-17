@@ -12,6 +12,9 @@ def check():
     dist = ROOT / 'dist'
     package = json.loads((ROOT / 'package.json').read_text())
     manifest = json.loads((dist / 'manifest.json').read_text())
+    for path in dist.rglob('*'):
+        parts = path.relative_to(dist).parts
+        assert 'artifacts' not in parts and not any(part.startswith('chatgo-diagnostics-') for part in parts), f'Local diagnostic export in distribution: {path}'
     assert manifest['manifest_version'] == 3, 'Expected MV3'
     assert manifest['version'] == package['version'], 'Package/manifest version mismatch'
     refs = [manifest['background']['service_worker'], manifest['action']['default_popup'],

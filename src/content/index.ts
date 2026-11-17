@@ -6,7 +6,8 @@ import { shouldEnableForSite } from '@/main/site-policy'
 import { resolveAdapter } from './sites'
 import { readSettings, onStorageChanged, isExtensionContextInvalidatedError } from '@/main/storage'
 import { CONTENT_MODULE_SETTING_KEYS, contentFeatureModules } from './modules/registry'
-import { initializeBranchDiagnostics, markBranchStartup } from './modules/branch-diagnostics'
+import { initializeBranchDiagnostics, markBranchStartup, refreshBranchDiagnostics } from './modules/branch-diagnostics'
+import { collectDiagnosticPage } from './modules/diagnostic-collector'
 
 initializeBranchDiagnostics()
 
@@ -67,6 +68,16 @@ function setupStorageListener(): void {
 
 // 响应运行时消息
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === 'DIAGNOSTICS_CHANGED' && _sender.id === chrome.runtime.id) {
+    void refreshBranchDiagnostics()
+    return false
+  }
+  if (message?.type === 'DIAGNOSTICS_COLLECT_PAGE' && _sender.id === chrome.runtime.id) {
+    collectDiagnosticPage(currentAdapter)
+      .then(data => sendResponse({ ok: true, data }))
+      .catch(error => sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) }))
+    return true
+  }
   if (message?.type === 'GET_PAGE_INFO') {
     sendResponse({
       ok: true,

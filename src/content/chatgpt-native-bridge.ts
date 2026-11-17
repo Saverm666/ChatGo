@@ -1,5 +1,6 @@
-import { findNativeComposer, hasNativeAttachmentPreview, hasNewNativeQuoteText, matchingNativeQuoteElements, nativeComposerContainer } from './sites/chatgpt-native'
-import { addNativeAttachment, attachmentApiFromRuntime, conversationIdFromUrl, findComposerScope } from './modules/chatgpt-native-runtime'
+import { readConversationRuntime } from './sites/chatgpt-conversation-runtime'
+import { findNativeComposer, isNativeComposerForConversation, hasNativeAttachmentPreview, hasNewNativeQuoteText, matchingNativeQuoteElements, nativeComposerContainer } from './sites/chatgpt-native'
+import { addNativeAttachment, composerConversationId, findComposerAttachmentController, attachmentApiFromRuntime, conversationIdFromUrl, findComposerScope } from './modules/chatgpt-native-runtime'
 import { discoverAttachmentApi, type NativeLoadReport } from './modules/chatgpt-native-loader'
 import { version } from '../../package.json'
 
@@ -10,6 +11,7 @@ const REQUEST_TYPE = 'chatgo:attach-native-quote'
 const RESULT_TYPE = 'chatgo:attach-native-quote-result'
 const CANCEL_TYPE = 'chatgo:cancel-native-quote'
 const pendingRequests = new Map<string, AbortController>()
+const recentQuoteResults: Array<{ at: number; ok: boolean; cancelled: boolean; reason?: string }> = []
 
 interface NativeQuoteRequest {
   source: 'chatgo-content'
@@ -92,6 +94,22 @@ let attachmentApi: ReturnType<typeof attachmentApiFromRuntime> = null
 let attachmentLoadReport: NativeLoadReport | null = null
 const loadedRuntimes = new Map<string, unknown>()
 
+const observedModuleUrls = new Set<string>()
+function rememberModuleUrl(url: string): void {
+  try {
+    const parsed = new URL(url)
+    if (parsed.origin !== location.origin || !/^\/cdn\/assets\/[^/]+\.js$/.test(parsed.pathname)) return
+    observedModuleUrls.add(parsed.href)
+    if (observedModuleUrls.size > 512) observedModuleUrls.delete(observedModuleUrls.values().next().value!)
+  } catch { /* Ignore non-module resource addresses. */ }
+}
+// Long-lived cached pages remove their startup scripts and resource timings.
+// Keep addresses only; loading the native API still happens on demand.
+try {
+  new PerformanceObserver(list => { for (const entry of list.getEntries()) rememberModuleUrl(entry.name) })
+    .observe({ type: 'resource', buffered: true })
+} catch { /* Older shells retain the DOM/resource fallback below. */ }
+
 async function loadAttachmentApi(expiresAt: number) {
   if (attachmentApi) return attachmentApi
   // Resource timing can already have dropped the startup entries. Include the
@@ -107,7 +125,9 @@ async function loadAttachmentApi(expiresAt: number) {
       return parsed.origin === location.origin && /^\/cdn\/assets\/[^/]+\.js$/.test(parsed.pathname)
     } catch { return false }
   })
-  const result = await discoverAttachmentApi(urls, expiresAt, async (url) => {
+  for (const url of urls) rememberModuleUrl(url)
+  const candidates = [...new Set([...urls, ...observedModuleUrls])]
+  const result = await discoverAttachmentApi(candidates, expiresAt, async (url) => {
     if (loadedRuntimes.has(url)) return loadedRuntimes.get(url)
     const runtime = await import(/* @vite-ignore */ url)
     loadedRuntimes.set(url, runtime)
@@ -128,8 +148,38 @@ interface QuoteContext {
 }
 
 async function attachCurrentNativeQuote(request: NativeQuoteRequest, context: QuoteContext): Promise<{ ok: boolean; reason?: string }> {
+  const controller = findComposerAttachmentController(context.composer)
+  if (controller) {
+    const before = new Set(controller.entries().map(entry => entry.id))
+    let added: { id: string } | undefined
+    let attached = false
+    try {
+      if (!context.isCurrent()) return { ok: false }
+      controller.add(request.markdown)
+      do {
+        await new Promise(resolve => setTimeout(resolve, 40))
+        added = controller.entries().find(entry => !before.has(entry.id) && entry.text === request.markdown.trim())
+        if (!context.isCurrent()) {
+          if (added) break
+          continue
+        }
+        if (Date.now() < request.expiresAt - 100 && added && hasNativeAttachmentPreview(document.body, added.id)) {
+          attached = true
+          return { ok: true }
+        }
+      } while (Date.now() < request.expiresAt - 150)
+      return { ok: false, reason: '原生输入框未确认新增引用卡片。' }
+    } finally {
+      if (!attached) {
+        added ??= controller.entries().find(entry => !before.has(entry.id) && entry.text === request.markdown.trim())
+        if (added) controller.remove(added.id)
+      }
+    }
+  }
   const api = await loadAttachmentApi(request.expiresAt)
   if (!context.isCurrent()) return { ok: false }
+  context.composer = findNativeComposer()!
+  context.container = nativeComposerContainer(context.composer)
   if (!api) return { ok: false, reason: `原生模块解析失败（阶段：${attachmentLoadReport?.stage ?? 'unknown'}）。` }
   if (Date.now() >= request.expiresAt) return { ok: false, reason: '解析原生模块超时。' }
   const scope = findComposerScope(context.composer)
@@ -167,7 +217,9 @@ async function attachCurrentNativeQuote(request: NativeQuoteRequest, context: Qu
 }
 
 function respond(id: string, ok: boolean, reason?: string, cancelled = false): void {
-  if (!ok && !cancelled) console.info('[ChatGo] 原生引用诊断', { version, reason, loader: attachmentLoadReport })
+  recentQuoteResults.push({ at: Date.now(), ok, cancelled, reason })
+  if (recentQuoteResults.length > 20) recentQuoteResults.shift()
+  if (!ok) console.info('[ChatGo] 原生引用诊断', { version, reason, loader: attachmentLoadReport })
   window.postMessage({ source: 'chatgo-page', type: RESULT_TYPE, id, ok, reason, cancelled }, window.location.origin)
 }
 
@@ -182,8 +234,9 @@ window.addEventListener('message', (event: MessageEvent) => {
     const composer = findNativeComposer()
     window.postMessage({
       source: 'chatgo-page', type: 'chatgo:diagnose-native-quote-result', id,
-      version, composer: Boolean(composer), appScope: Boolean(composer && findComposerScope(composer)),
-      conversation: Boolean(conversationIdFromUrl(location.href)), api: Boolean(api), loader: attachmentLoadReport
+      version, composer: Boolean(composer), composerController: Boolean(composer && findComposerAttachmentController(composer)),
+      composerConversationId: composer ? composerConversationId(composer) : null, appScope: Boolean(composer && findComposerScope(composer)),
+      conversation: Boolean(conversationIdFromUrl(location.href)), api: Boolean(api), loader: attachmentLoadReport, recentResults: recentQuoteResults
     }, location.origin)
   })().catch(() => {
     window.postMessage({ source: 'chatgo-page', type: 'chatgo:diagnose-native-quote-result', id, version, error: '诊断执行失败' }, location.origin)
@@ -221,17 +274,24 @@ window.addEventListener('message', (event: MessageEvent<NativeQuoteRequest>) => 
     respond(request.id, false, '当前页面未找到可用的 ChatGPT 输入框。')
     return
   }
+  if (!isNativeComposerForConversation(composer, conversationIdFromUrl(request.pageUrl))) {
+    respond(request.id, false, '输入框原生会话归属与当前地址不一致。', true)
+    return
+  }
   const controller = new AbortController()
   const context: QuoteContext = {
     composer, container, signal: controller.signal,
-    isCurrent: () => !controller.signal.aborted && composer.isConnected &&
-      location.href === request.pageUrl && findNativeComposer() === composer
+    isCurrent: () => {
+      const current = findNativeComposer()
+      return !controller.signal.aborted && location.href === request.pageUrl && Boolean(current) &&
+        isNativeComposerForConversation(current!, conversationIdFromUrl(request.pageUrl))
+    }
   }
   pendingRequests.set(request.id, controller)
   void (async () => {
     const current = await attachCurrentNativeQuote(request, context)
-    if (!context.isCurrent()) { respond(request.id, false, undefined, true); return }
     if (current.ok) { respond(request.id, true); return }
+    if (!context.isCurrent()) { respond(request.id, false, undefined, true); return }
     const native = await loadNativeFunctions()
     if (!context.isCurrent()) { respond(request.id, false, undefined, true); return }
     if (!native || Date.now() >= request.expiresAt) {
@@ -240,6 +300,11 @@ window.addEventListener('message', (event: MessageEvent<NativeQuoteRequest>) => 
     }
     const { store, transform } = native
     const previous = store.getState().targetedContent
+    // 旧外壳只有一个 targetedContent 槽位；已有引用时交给 Markdown 追加，避免替换它。
+    if (previous) {
+      respond(request.id, false, '输入框已有原生引用，改用 Markdown 追加。')
+      return
+    }
     const previousElements = new Map([...matchingNativeQuoteElements(container, request.label)]
       .map((element) => [element, element.textContent]))
     const previousLabel = previous && typeof previous === 'object' && 'label' in previous ? previous.label : undefined
@@ -272,3 +337,35 @@ window.addEventListener('message', (event: MessageEvent<NativeQuoteRequest>) => 
 })
 
 export {}
+
+// Keep navigation scoped to the exact route and committed native conversation.
+window.addEventListener('message', (event: MessageEvent) => {
+  const request = event.data
+  if (event.source !== window || event.origin !== location.origin || request?.source !== 'chatgo-content' ||
+      request.type !== 'chatgo:conversation-model' || typeof request.id !== 'string' || request.pageUrl !== location.href) return
+  const reply = (body: Record<string, unknown>) => window.postMessage({ source: 'chatgo-page', type: 'chatgo:conversation-model-result',
+    id: request.id, pageUrl: request.pageUrl, snapshot: null, jumped: false, ...body }, location.origin)
+  void (async () => {
+    const conversationId = conversationIdFromUrl(request.pageUrl)
+    if (!conversationId) { reply({ reason: 'no-conversation-url' }); return }
+    const model = readConversationRuntime(document, conversationId)
+    if ('failure' in model) { reply({ reason: model.failure }); return }
+    let jumped = false
+    if (typeof request.key === 'string') {
+      await model.scrollTo(request.key)
+      jumped = location.href === request.pageUrl
+    }
+    if (location.href === request.pageUrl) reply({ snapshot: model.snapshot, jumped })
+  })().catch(() => reply({ reason: 'jump-failed' }))
+})
+
+// SPA 路由变化时通知隔离世界，替代内容脚本的定时轮询。
+for (const method of ['pushState', 'replaceState'] as const) {
+  const original = history[method]
+  history[method] = function (this: History, ...args: Parameters<History['pushState']>) {
+    const before = location.href
+    const result = original.apply(this, args)
+    if (location.href !== before) window.postMessage({ source: 'chatgo-page', type: 'chatgo:route-changed' }, location.origin)
+    return result
+  }
+}

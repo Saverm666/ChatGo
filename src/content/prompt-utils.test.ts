@@ -42,6 +42,26 @@ test('sorts pinned prompts first, then recently used, then recently updated', ()
   assert.deepEqual(sortPrompts(prompts).map((prompt) => prompt.id), ['pinned', 'used', 'old'])
 })
 
+test('keeps pinned prompts in their stored order instead of reordering by usage', () => {
+  const prompts: SavedPrompt[] = [
+    { ...basePrompt, id: 'pinned-first', pinned: true, createdAt: 100, lastUsedAt: 10 },
+    { ...basePrompt, id: 'pinned-second', pinned: true, createdAt: 200, lastUsedAt: 900 },
+    { ...basePrompt, id: 'used', lastUsedAt: 500 },
+    { ...basePrompt, id: 'idle' }
+  ]
+
+  assert.deepEqual(
+    sortPrompts(prompts).map((prompt) => prompt.id),
+    ['pinned-first', 'pinned-second', 'used', 'idle']
+  )
+
+  const afterUse = markPromptUsed(prompts, 'pinned-first', 5000)
+  assert.deepEqual(
+    sortPrompts(afterUse).map((prompt) => prompt.id),
+    ['pinned-first', 'pinned-second', 'used', 'idle']
+  )
+})
+
 test('marks a prompt as used without changing other prompts', () => {
   const prompts: SavedPrompt[] = [basePrompt, { ...basePrompt, id: 'p2', usedCount: 4 }]
   const next = markPromptUsed(prompts, 'p2', 900)

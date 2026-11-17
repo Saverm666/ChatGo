@@ -1,16 +1,14 @@
 // ChatGPT 分支作用域：普通聊天分支 / 工作分支。
 // 分支入口统一走直接解析地址的 /branch/{conversationId}/{messageId} 路由，
 // 不再操作消息菜单，所以这里只需要“从当前地址推断作用域”这一件事。
-export type ChatGptBranchScope = 'chat' | 'work'
+import { chatGptScope } from '../../main/chatgpt-branch.ts'
+import type { ChatGptBranchScope } from '../../main/types.ts'
+export type { ChatGptBranchScope } from '../../main/types.ts'
 
 // 作用域跟随当前上下文：已经在 Work 模式里就从 Work 分支。
 export function getChatGptBranchScopeFromUrl(url: string): ChatGptBranchScope {
   try {
-    const parsed = new URL(url)
-    const surface = (parsed.searchParams.get('surface') ?? '').toLowerCase()
-    if (surface === 'work') return 'work'
-    if (/(^|\/)work(\/|$)/i.test(parsed.pathname)) return 'work'
-    return 'chat'
+    return chatGptScope(url)
   } catch {
     return 'chat'
   }

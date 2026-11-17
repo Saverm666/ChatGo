@@ -33,3 +33,8 @@ Thumbs.db
 ChatGPT-Voyager/
 GPT_page/
 artifacts/
+
+# Raw diagnostic exports are local-only, even if saved outside artifacts/.
+chatgo-diagnostics-*/
+*.chatgo-diagnostics.json
+*.chatgo-diagnostics.zip

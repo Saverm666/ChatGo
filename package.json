@@ -1,6 +1,6 @@
 {
   "name": "chatgo",
-  "version": "0.16.5",
+  "version": "0.19.1",
   "private": true,
   "type": "module",
   "description": "ChatGo - 普适化 AI 聊天站点效率增强的 Chrome 扩展",
@@ -11,6 +11,7 @@
     "test": "node --test \"src/**/*.test.ts\"",
     "preview": "vite preview",
     "test:runtime": "python3 tests/verify-runtime.py",
+    "diagnostics:receiver": "python3 tools/diagnostic_receiver.py --install",
     "licenses:collect": "python3 tools/collect-licenses.py",
     "release:check": "python3 tools/release.py --check",
     "release:pack": "python3 tools/release.py",

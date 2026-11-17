@@ -58,6 +58,7 @@ import { editorBridge } from '@/content/editor-bridge'
 import { sendRuntimeMessage } from '@/main/messaging'
 
 const CgFormulaPreview = defineAsyncComponent(() => import('@/content/ui/CgFormulaPreview.vue'))
+const DiagnosticCenter = defineAsyncComponent(() => import('@/content/ui/DiagnosticCenter.vue'))
 
 const props = defineProps<{
   adapter: SiteAdapter
@@ -85,7 +86,11 @@ const prompts = ref<SavedPrompt[]>([])
 const history = ref<FormulaHistoryEntry[]>([])
 const expanded = ref(Boolean(props.initialExpanded))
 const dragging = ref(false)
-const activePage = ref<'library' | 'sites'>('library')
+const activePage = ref<'library' | 'sites' | 'diagnostics'>('library')
+
+function openDiagnostics(): void {
+  activePage.value = 'diagnostics'
+}
 const activeTab = ref<'prompts' | 'formula'>('prompts')
 const promptSearch = ref('')
 const promptCategoryFilter = ref(ALL_PROMPT_CATEGORIES)
@@ -525,7 +530,7 @@ onBeforeUnmount(() => {
             </div>
             <div class="cg-panel__brand-content">
               <div class="cg-panel__title-line">
-                <h1>ChatGo</h1>
+                <h1 class="cg-panel__brand-name" @dblclick.stop.prevent="openDiagnostics">ChatGo</h1>
                 <span class="cg-panel__site">{{ siteName }}</span>
               </div>
             </div>
@@ -639,6 +644,7 @@ onBeforeUnmount(() => {
             </section>
           </template>
 
+          <DiagnosticCenter v-else-if="activePage === 'diagnostics'" @back="activePage = 'library'" />
           <section v-else class="cg-page cg-site-page">
             <div class="cg-site-page__topbar">
               <button class="cg-ghost-btn cg-ghost-btn--icon" type="button" aria-label="返回" title="返回" @click="closeSiteManager">

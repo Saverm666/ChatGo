@@ -37,6 +37,8 @@ Replace the version in the checksum filename with the version being tested. On W
 
 `tests/verify-runtime.py` is tracked and runs without real accounts or external site traffic. An optional local Gemini HTML snapshot adds a case when present; the core suite does not depend on it. The diagnostic console helper is tracked at `tools/diagnose-gemini-branch.js`; `scripts/` remains ignored for local tools. Run browser regressions from a tracked-files-only checkout before release so ignored working-directory files cannot hide missing dependencies.
 
+Full-diagnostic regressions load the real MV3 extension, use Chrome's debugger API and IndexedDB, and run a local TLS WebSocket/SSE fixture (requires the `openssl` command). Export tests start a loopback receiver and write real files under a temporary workspace, checking that neither a directory chooser nor an extra page appears. Receiver unit tests cover raw binary chunks, idempotent retries, fixed-root paths, origin/token checks and incomplete-file rejection.
+
 The Verify GitHub Actions workflow runs on main pushes, pull requests, manual dispatch and Mondays at **10:00 Asia/Shanghai**. It also compares rebuilt `dist/` and license notices against Git and uploads a verified ZIP and checksum. Local results do not establish that hosted CI passed: link the actual Actions run in the release record.
 
 ## Manual Chrome checks before declaring a release fully verified
@@ -49,11 +51,15 @@ Use a separate Chrome profile with disposable conversations. Record Chrome versi
 | Repository installation | Load `ChatGo/dist/`; extension and assets work without a dev server |
 | Upgrade | Save a prompt and change a setting; replace files at the same path and reload; both remain after refresh |
 | ChatGPT quotation | Select Markdown, list and formula text; create conversation/work branches; native quote or clear Markdown fallback appears without changing the source selection content |
+| ChatGPT branch reuse | Select different messages while the source has no new nodes; the same branch receives both quotes and preserves its unsent draft. Close/reopen it, repeat in Work, then add a source node and verify a new branch. Branch within the destination to verify independent child branches. |
+| ChatGPT delivery recovery | Navigate away or delay loading during delivery; no quote reaches another conversation. Retry a failed delivery within two minutes; preserve existing attachments and avoid duplicate insertion after a lost acknowledgement. A login/network failure must not delete the saved association. |
 | Gemini isolation | Branch from a selected response, including a numbered account path; source draft stays unchanged; only the new tab receives one quote |
 | Gemini failure | Cancel or interrupt a branch request; no guessed destination or text insertion in the source tab; error is visible |
 | Copy and input | On ChatGPT, Gemini, DeepSeek and Qwen: formula/Markdown copy works; Enter inserts a newline and Ctrl+Enter sends; Ctrl+Enter does not stop ongoing generation |
 | Settings lifecycle | Disable/re-enable features and navigate within the site; no duplicate panels, listeners or stale branch insertions |
 | Diagnostics | Start/stop Gemini diagnostics; report contains timing stages, no conversation text or login credentials; disabled diagnostics stop recording |
+| Full local diagnostics | Double-click the floating-panel name; one capture/save action starts the browser debugger and captures HTML, sources, raw network data and logs. Verify normal close does not stop recording, branches are followed, unrelated tabs require explicit joining, and stop/restart disables capture. |
+| Workspace export | In Windows Chrome, verify one-click saves into `artifacts/diagnostics/` through the local receiver without a picker or extra page. Stop the receiver and confirm explicit errors and retained data. Confirm large UTF-8/binary data, stream order, missing-body reporting and Git/release exclusion. |
 
 UnicodeMath conversion depends on the converter being available in the current runtime. Record unavailable conversion as a limitation rather than marking it passed. Simulated tests do not establish live website compatibility or Chrome MV3 installation behavior.
 

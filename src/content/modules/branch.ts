@@ -19,8 +19,12 @@ import {
   isLocalChatGptConversationUrl
 } from './chatgpt-branch-route'
 import { requestGeminiBranch } from './gemini-native-branch'
+import { isChatGptBranchSourceStable } from '../sites/chatgpt'
+import { hasVirtualChatGptTranscript, requestConversationModel } from '../sites/chatgpt-conversation'
+import { chatGptConversation } from '../../main/chatgpt-branch'
 import { findGeminiBranchSource } from '../sites/gemini'
 import { beginBranchDiagnostic, markBranchDiagnostic } from './branch-diagnostics'
+import { consumeChatGptBranchTasks, startChatGptBranchConsumer, stopChatGptBranchConsumer } from './chatgpt-branch-consumer'
 
 const BRANCH_BUTTON_IDLE_LABEL = '分支提问'
 const CHAT_BRANCH_LABEL = '对话分支'
@@ -605,6 +609,7 @@ function isVisibleElement(element: Element): element is HTMLElement {
 
 // 普适化：在新对话页找到输入框并粘贴草稿
 function findComposer(): HTMLElement | null {
+  if (adapter?.findComposer) return adapter.findComposer(document, location.href)
   const selector = adapter?.selectors.composer
   if (selector) {
     // 按选择器书写顺序逐条尝试，而不是把整张列表交给 querySelectorAll：
@@ -617,6 +622,9 @@ function findComposer(): HTMLElement | null {
       }
     }
   }
+  // ChatGPT 的写作区块也是可编辑元素；页面加载时未出现输入框就继续等待，
+  // 不能把文档编辑区当作通用输入框。
+  if (adapter?.id === 'chatgpt') return null
   // 通用回退
   const fallbackCandidates = Array.from(document.querySelectorAll('div[contenteditable="true"], textarea'))
   for (const el of fallbackCandidates) {
@@ -703,8 +711,44 @@ async function insertTextIntoComposer(composer: HTMLElement, text: string): Prom
   return Boolean(confirmed)
 }
 
+// 复用分支时只在尾部插入，保留站点编辑器结构、原有草稿和附件。
+async function appendTextIntoComposer(composer: HTMLElement, text: string): Promise<boolean> {
+  const before = getComposerPlainText(composer)
+  const addition = `${before ? '\n\n' : ''}${text.replace(/^\n+/, '')}`
+  composer.focus()
+  placeCaretAtEnd(composer)
+  const event = new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: addition })
+  const expected = normalizeComparableText(`${before}${addition}`)
+  const confirmed = () => normalizeComparableText(getComposerPlainText(composer)).includes(expected)
+  if (!composer.dispatchEvent(event)) return confirmed()
+  let inserted = false
+  try { inserted = document.execCommand('insertText', false, addition) } catch { /* 回退到安全的尾部追加。 */ }
+  if (!inserted && !confirmed()) {
+    // 站点若已处理了部分输入，停止本次回退，避免再追加一份。
+    if (getComposerPlainText(composer) !== before) return false
+    if (composer instanceof HTMLTextAreaElement || composer instanceof HTMLInputElement) {
+      composer.setRangeText(addition, composer.value.length, composer.value.length, 'end')
+    } else {
+      const selection = window.getSelection()
+      if (!selection?.rangeCount || !composer.contains(selection.anchorNode)) return false
+      const range = selection.getRangeAt(0)
+      range.collapse(false)
+      range.insertNode(document.createTextNode(addition))
+    }
+  }
+  composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: addition }))
+  placeCaretAtEnd(composer)
+  return Boolean(await waitForValue(() => {
+    return confirmed() ? true : null
+  }, { timeoutMs: 1500, intervalMs: 80 }))
+}
+
 // 消费待处理的分支草稿（在新对话页加载后调用）
 async function consumePendingBranchDraft(): Promise<void> {
+  if (adapter?.id === 'chatgpt') {
+    await consumeChatGptBranchTasks()
+    // 兼容升级前仍在中转的原有草稿。
+  }
   if (!enabled || consumeInFlight) return
   consumeInFlight = true
   const controller = new AbortController()
@@ -779,8 +823,24 @@ async function openChatGptBranchRoute(
   snapshot: SelectionSnapshot,
   branchUrl: string
 ): Promise<void> {
-  const saveResult = await sendRuntimeMessage({
-    type: 'CREATE_BRANCH_DRAFT',
+  const pageUrl = location.href
+  const targetScope = getChatGptBranchScopeFromUrl(branchUrl)
+  let source = adapter?.getBranchSource?.(pageUrl, document) ?? null
+  const model = await requestConversationModel()
+  if (location.href !== pageUrl) throw new Error('来源对话已切换，请重新选择引用。')
+  const conversation = chatGptConversation(pageUrl)
+  if (model.snapshot && conversation && !conversation.temporary && isChatGptBranchSourceStable(pageUrl, document)) {
+    source = model.snapshot.latestNodeId ? { conversationId: conversation.id, scope: conversation.scope,
+      latestNodeId: model.snapshot.latestNodeId } : null
+  } else if (hasVirtualChatGptTranscript()) {
+    // A virtual window cannot establish the latest message from DOM order.
+    source = null
+  }
+  const result = await sendRuntimeMessage({
+    type: 'OPEN_CHATGPT_BRANCH',
+    branchUrl,
+    targetScope,
+    source,
     draft: {
       text: formatBranchQuotedMarkdown(snapshot.markdown),
       nativeQuote: snapshot.messageId ? {
@@ -794,18 +854,8 @@ async function openChatGptBranchRoute(
       createdAt: Date.now()
     }
   })
-  if (!saveResult.ok) throw new Error(saveResult.error ?? '保存 ChatGPT 分支草稿失败。')
-  try {
-    const openResult = await sendRuntimeMessage({
-      type: 'OPEN_BRANCH_TAB',
-      url: branchUrl
-    })
-    if (!openResult.ok) throw new Error(openResult.error ?? '打开 ChatGPT 分支标签页失败。')
-    hideUi()
-  } catch (error) {
-    await sendRuntimeMessage({ type: 'CLEAR_BRANCH_DRAFT' })
-    throw error
-  }
+  if (!result.ok) throw new Error(result.error ?? '打开 ChatGPT 分支失败。')
+  hideUi()
 }
 
 async function openGeminiNativeBranch(snapshot: SelectionSnapshot): Promise<void> {
@@ -910,6 +960,7 @@ async function openSelectionInBranch(scope?: ChatGptBranchScope): Promise<void> 
     console.error('[ChatGo] 打开分支失败。', error)
     const localConversation = adapter.id === 'chatgpt' && isLocalChatGptConversationUrl(window.location.href)
     setButtonState('error', localConversation ? '先发送消息' : BRANCH_BUTTON_ERROR_LABEL)
+    if (activeActionButton && error instanceof Error) activeActionButton.title = error.message
     if (localConversation && activeActionButton) {
       activeActionButton.title = '当前分支尚未保存。先在此分支发送一条消息，再创建新的分支。'
     }
@@ -974,6 +1025,11 @@ export const branch = {
     if (enabled) return
     enabled = true
     adapter = siteAdapter
+    if (adapter.id === 'chatgpt') startChatGptBranchConsumer({
+      findComposer,
+      append: appendTextIntoComposer,
+      unavailable: () => adapter?.isBranchUnavailable?.(document) ?? false
+    })
     ensureUi()
     document.addEventListener('selectionchange', handleSelectionChange, true)
     document.addEventListener('mouseup', handleMouseUp, true)
@@ -992,6 +1048,7 @@ export const branch = {
   disable(): void {
     if (!enabled) return
     enabled = false
+    if (adapter?.id === 'chatgpt') stopChatGptBranchConsumer()
     geminiBranchController?.abort()
     geminiBranchController = null
     consumeController?.abort()

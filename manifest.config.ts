@@ -19,7 +19,8 @@ export default defineManifest({
     '48': 'src/assets/icons/icon48.png',
     '128': 'src/assets/icons/icon128.png'
   },
-  permissions: ['storage', 'tabs'],
+  permissions: ['storage', 'tabs', 'debugger'],
+  host_permissions: ['http://127.0.0.1/*'],
   background: {
     service_worker: 'src/background/index.ts',
     type: 'module'

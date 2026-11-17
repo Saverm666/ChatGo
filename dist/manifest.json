@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "ChatGo",
   "description": "为多家 AI 聊天站点提供公式复制、Markdown 复制、提示词收藏、对话导航、分支提问与输入增强。",
-  "version": "0.16.5",
+  "version": "0.19.1",
   "icons": {
     "16": "src/assets/icons/icon16.png",
     "32": "src/assets/icons/icon32.png",
@@ -11,7 +11,11 @@
   },
   "permissions": [
     "storage",
-    "tabs"
+    "tabs",
+    "debugger"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
   ],
   "background": {
     "service_worker": "service-worker-loader.js",
@@ -97,26 +101,27 @@
         "assets/KaTeX_Typewriter-Regular-C0xS9mPB.woff",
         "assets/KaTeX_Typewriter-Regular-D3Ib7_Hf.ttf",
         "assets/chunk-vcISjTlQ.js",
+        "assets/chunk-Msywb4LN.js",
         "assets/chunk-0mBnFMlJ.js",
-        "assets/chunk-DfYg31eW.js",
         "assets/chunk-CnQRH7R8.js",
         "assets/chunk-C_QR48QD.js",
         "assets/chunk-SczAOPc_.js",
         "assets/chunk-D2lC3_W9.js",
-        "assets/chunk-lZiJJzd3.js",
-        "assets/chunk-5U1eQeNJ.js",
-        "assets/chunk-s3CDdupv.js",
+        "assets/chunk-DOQwUjJr.js",
+        "assets/chunk-CwzGaykk.js",
+        "assets/chunk-cnbtM7vX.js",
         "assets/chunk-DG0pm0e9.js",
         "assets/chunk-C_fbAli6.js",
         "assets/chunk-UChlLmmp.js",
-        "assets/chunk-BYescosr.js",
-        "assets/chunk-DQfvPVKZ.js",
+        "assets/chunk-BOG_LW4X.js",
+        "assets/chunk-CQ1_0N-B.js",
         "assets/chunk-BDdTFO9S.js",
         "assets/chunk-C7z6lADb.js",
-        "assets/chunk-D5EDNqxn.js",
+        "assets/chunk-eOleOxYi.js",
+        "assets/chunk-CGaFevgh.js",
         "assets/chunk-B4J1vR-A.js",
         "assets/chunk-uLN8M5ZI.js",
-        "assets/chunk-Ro3tRIqG.js"
+        "assets/chunk-uCQycDJo.js"
       ],
       "use_dynamic_url": false
     },
@@ -134,7 +139,7 @@
         "https://chatgpt.com/*"
       ],
       "resources": [
-        "assets/chunk-DapdtI8b.js"
+        "assets/chunk-Dx4ODsxq.js"
       ],
       "use_dynamic_url": false
     }
@@ -152,7 +157,7 @@
     },
     {
       "js": [
-        "assets/chunk-DapdtI8b.js"
+        "assets/chunk-Dx4ODsxq.js"
       ],
       "matches": [
         "https://chatgpt.com/*"
@@ -162,7 +167,7 @@
     },
     {
       "js": [
-        "assets/index.ts-loader-i9DJmS2x.js"
+        "assets/index.ts-loader-DKZwMNao.js"
       ],
       "matches": [
         "https://chatgpt.com/*",

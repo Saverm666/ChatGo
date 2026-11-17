@@ -1,3 +1,5 @@
+import { currentChatGptFiber as currentFiber, type ChatGptFiber as Fiber } from '../sites/chatgpt-react.ts'
+
 // Adapter for the Rspack/Maitai ChatGPT composer.
 // Resolve the existing runtime and AppScope; never instantiate another store.
 export interface NativeScope {
@@ -6,16 +8,9 @@ export interface NativeScope {
   set(binding: unknown, key: string, update: (value: NativeAttachment[]) => NativeAttachment[]): void
 }
 export interface NativeAttachment { id: string; text: string }
-interface Fiber {
-  key?: string | null
-  return?: Fiber
-  memoizedState?: { memoizedState?: unknown; next?: Fiber['memoizedState'] }
-  memoizedProps?: { conversationId?: unknown }
-}
-
 export function hasReactAncestorKey(element: object, key: string): boolean {
   const fiberKey = Object.keys(element).find((name) => name.startsWith('__reactFiber$'))
-  let fiber = fiberKey ? (element as Record<string, unknown>)[fiberKey] as Fiber : undefined
+  let fiber = currentFiber(fiberKey ? (element as Record<string, unknown>)[fiberKey] as Fiber : undefined)
   for (let depth = 0; fiber && depth < 100; depth++, fiber = fiber.return) {
     if (fiber.key === key) return true
   }
@@ -30,7 +25,7 @@ export function findComposerScope(element: object): NativeScope | null {
   for (let depth = 0; host && depth < 30; depth++) {
     const key = Object.keys(host).find((key) => key.startsWith('__reactFiber$'))
     if (key) {
-      fiber = (host as Record<string, unknown>)[key] as Fiber
+      fiber = currentFiber((host as Record<string, unknown>)[key] as Fiber)
       if (fiber) break
     }
     host = (host as { parentElement?: object | null }).parentElement ?? null
@@ -185,4 +180,60 @@ export function addNativeAttachment(api: AttachmentApi, scope: NativeScope, conv
       }
     }
   )
+}
+
+// The captured composer exposes its own add/remove callbacks. They close over
+// the mounted draft key (which can differ from the URL on a reused branch).
+// Prefer these over reconstructing that private key from the route.
+export function findComposerAttachmentController(element: object): {
+  add(text: string): void; remove(id: string): void; entries(): NativeAttachment[]
+} | null {
+  let host: object | null = element
+  let fiber: Fiber | undefined
+  for (let depth = 0; host && depth < 30; depth++) {
+    const key = Object.keys(host).find(key => key.startsWith('__reactFiber$'))
+    if (key) { fiber = currentFiber((host as Record<string, Fiber>)[key]); break }
+    host = (host as { parentElement?: object | null }).parentElement ?? null
+  }
+  for (let depth = 0; fiber && depth < 100; depth++, fiber = fiber.return) {
+    const owner = fiber
+    const props = owner.memoizedProps as Record<string, unknown> | undefined
+    if (!props || !Array.isArray(props.selectedTextAttachments) ||
+        typeof props.onAddSelectedTextAttachment !== 'function' ||
+        typeof props.onSelectedTextAttachmentRemove !== 'function') continue
+    const initial = props.selectedTextAttachments
+    return {
+      add: props.onAddSelectedTextAttachment as (text: string) => void,
+      remove: props.onSelectedTextAttachmentRemove as (id: string) => void,
+      entries: () => {
+        // The host fiber pointer can alternate after a committed update.
+        const current = currentFiber(owner)
+        const entries = (current?.memoizedProps as Record<string, unknown> | undefined)?.selectedTextAttachments
+        return Array.isArray(entries) ? entries as NativeAttachment[] : initial as NativeAttachment[]
+      }
+    }
+  }
+  return null
+}
+
+export function composerConversationId(element: object): string | null {
+  const dom = element as Element
+  if (typeof dom.closest === 'function') {
+    const owner = dom.closest('[data-map-composer-conversation]')?.getAttribute('data-map-composer-conversation')
+    if (owner) return owner
+  }
+  let host: object | null = element
+  for (let count = 0; host && count < 30; count++) {
+    const key = Object.keys(host).find(key => key.startsWith('__reactFiber$'))
+    if (key) {
+      let fiber = currentFiber((host as Record<string, Fiber>)[key])
+      for (let depth = 0; fiber && depth < 100; depth++, fiber = fiber.return) {
+        const id = fiber.memoizedProps?.conversationId
+        if (typeof id === 'string' && id) return id
+      }
+      return null
+    }
+    host = (host as { parentElement?: object | null }).parentElement ?? null
+  }
+  return null
 }

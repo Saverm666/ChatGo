@@ -1,4 +1,7 @@
-import { hasReactAncestorKey } from '../modules/chatgpt-native-runtime.ts'
+import { composerConversationId, conversationIdFromUrl, hasReactAncestorKey } from '../modules/chatgpt-native-runtime.ts'
+
+import { findMainWorldTranscriptRoot } from './chatgpt-conversation-runtime.ts'
+import { currentChatGptFiber, type ChatGptFiber } from './chatgpt-react.ts'
 
 // Captured native composer and selected-text tiles (2026-09-26).
 export const CHATGPT_NATIVE_FORM = 'form[data-chatgpt-composer]'
@@ -41,9 +44,36 @@ function visible(element: Element): boolean {
   return style.visibility !== 'hidden' && style.visibility !== 'collapse'
 }
 
+// Local draft keys survive server URL assignment. Verify both the visible
+// transcript and the committed React ancestry before calling native callbacks.
+export function isNativeComposerForConversation(composer: HTMLElement, conversationId: string | null): boolean {
+  const owner = composerConversationId(composer)
+  if (!owner || owner === conversationId) return true
+  if (!conversationId || !owner.startsWith('local-chatgpt:')) return false
+  const root = findMainWorldTranscriptRoot(document, conversationId)
+  if (root?.getAttribute('data-chatgpt-conversation-selection-target') !== owner) return false
+  for (let host: HTMLElement | null = composer, depth = 0; host && depth < 30; host = host.parentElement, depth++) {
+    const key = Object.keys(host).find(key => key.startsWith('__reactFiber$'))
+    if (!key) continue
+    const fiber = (host as unknown as Record<string, ChatGptFiber>)[key]
+    for (let node = currentChatGptFiber(fiber), count = 0; node && count < 150; node = node.return, count++) {
+      if (node.memoizedProps?.conversationId === conversationId) return true
+    }
+    return false
+  }
+  return false
+}
+
 export function findNativeComposer(): HTMLElement | null {
   for (const selector of CHATGPT_NATIVE_COMPOSER_CANDIDATES) {
     for (const element of document.querySelectorAll<HTMLElement>(selector)) {
+      if (element.closest('[data-app-shell-active-page="false"], [hidden], [inert]')) continue
+      const owner = element.closest('[data-map-composer-conversation]')?.getAttribute('data-map-composer-conversation')
+      const conversationId = conversationIdFromUrl(location.href)
+      if (owner && owner !== conversationId) {
+        const root = conversationId && owner.startsWith('local-chatgpt:') && findMainWorldTranscriptRoot(document, conversationId)
+        if (!root || root.getAttribute('data-chatgpt-conversation-selection-target') !== owner) continue
+      }
       if (visible(element)) return element
     }
   }

@@ -5,12 +5,16 @@ import { DEFAULT_SETTINGS, STORAGE_KEYS } from '@/main/constants'
 import type { BranchPromptDraft } from '@/main/types'
 import { isExtensionContextInvalidatedError } from '@/main/storage'
 import { handleBranchDiagnostic } from './branch-diagnostics'
+import { handleChatGptBranchMessage, updateChatGptBranchTab } from './chatgpt-branches'
+import { followDiagnosticBranch, handleDiagnosticMessage, installDiagnosticBackend, recordDiagnosticRuntime } from './diagnostics'
 import {
   canTabConsumeBranchDraft,
   canTabConsumeNativeChatGptDraft,
   canTabConsumeNativeGeminiDraft,
   isFreshBranchDraft
 } from './branch-draft'
+
+installDiagnosticBackend()
 
 // 清空分支草稿
 async function clearBranchDraft(): Promise<void> {
@@ -25,7 +29,25 @@ chrome.runtime.onInstalled.addListener(async () => {
 })
 
 // 消息处理
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (typeof message?.type === 'string' && message.type.startsWith('DIAGNOSTICS_')) {
+    if (sender.id !== chrome.runtime.id) return false
+    handleDiagnosticMessage(message, sender)
+      .then(data => respond({ ok: true, data }))
+      .catch(error => respond({ ok: false, error: error instanceof Error ? error.message : String(error) }))
+    return true
+  }
+  recordDiagnosticRuntime('extension-message', message, sender.tab?.id)
+  const sendResponse = (response: unknown) => {
+    recordDiagnosticRuntime('extension-response', { type: message?.type, response }, sender.tab?.id)
+    respond(response)
+  }
+  if (['OPEN_CHATGPT_BRANCH', 'PULL_CHATGPT_BRANCH_TASK', 'ACK_CHATGPT_BRANCH_TASK'].includes(message?.type)) {
+    handleChatGptBranchMessage(message, sender)
+      .then(data => sendResponse({ ok: true, data }))
+      .catch(error => sendResponse({ ok: false, error: error instanceof Error ? error.message : '分支复用失败。' }))
+    return true
+  }
   if (message?.type === 'BRANCH_DIAGNOSTIC') {
     if (!sender.tab?.url || new URL(sender.tab.url).hostname !== 'gemini.google.com') return false
     handleBranchDiagnostic(message, sender.tab.id)
@@ -108,6 +130,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         mark('background.create-tab-end')
 
         try {
+          await followDiagnosticBranch(sourceTabId, tab.id, targetUrl.href)
           await chrome.storage.local.set({
             [STORAGE_KEYS.BRANCH_DRAFT]: { ...draft, targetTabId: tab.id }
           })
@@ -184,6 +207,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   return false
+})
+
+chrome.tabs.onUpdated.addListener((tabId, change) => {
+  if (change.url) void updateChatGptBranchTab(tabId, change.url).catch(error => console.warn('[ChatGo] 更新分支关联失败。', error))
+})
+chrome.tabs.onRemoved.addListener(tabId => {
+  void updateChatGptBranchTab(tabId).catch(error => console.warn('[ChatGo] 清理分支标签页失败。', error))
 })
 
 // 全局错误兜底：吞掉扩展上下文失效错误

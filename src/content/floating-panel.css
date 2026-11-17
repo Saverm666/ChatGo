@@ -1818,3 +1818,11 @@
   from { opacity: 0; transform: translateX(4px); }
   to { opacity: 1; transform: translateX(0); }
 }
+/* Diagnostics stays a compact utility inside the existing panel. */
+.cg-panel__brand-name { user-select: none; }
+.cg-diagnostic-page { gap: 12px; }
+.cg-diagnostic-save { justify-content: center; gap: 8px; min-height: 38px; }
+.cg-diagnostic-save:disabled { opacity: .55; cursor: default; }
+.cg-diagnostic-copy { color: var(--cg-text-muted); font-size: 12px; line-height: 1.7; margin: 0; overflow-wrap: anywhere; }
+.cg-diagnostic-tools { display: flex; gap: 8px; }
+.cg-diagnostic-error { color: var(--cg-danger); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }

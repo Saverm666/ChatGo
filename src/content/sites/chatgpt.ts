@@ -26,7 +26,47 @@
 //    工作分支页（`?surface=work`）的输入框容器不是那个 form，因此输入框选择器
 //    额外保留一条不带容器限定的 `[data-composer-markdown]` 精确候选。
 
-import type { SiteAdapter } from '@/main/types'
+import type { ChatGptBranchSource, SiteAdapter } from '@/main/types'
+import { chatGptConversation } from '../../main/chatgpt-branch.ts'
+import { findChatGptTranscriptRoot, TRANSCRIPT_TARGET_ATTR } from './chatgpt-transcript.ts'
+
+export function isChatGptBranchSourceStable(url: string, document: Document): boolean {
+  const params = new URL(url).searchParams
+  return params.get('temporary-chat') !== 'true' && params.get('training_disabled') !== 'true' &&
+    !document.querySelector('[data-stop-generating], button[data-testid="stop-button"]')
+}
+
+export function getChatGptBranchSource(url: string, document: Document): ChatGptBranchSource | null {
+  const conversation = chatGptConversation(url)
+  if (!conversation || conversation.temporary) return null
+  if (!isChatGptBranchSourceStable(url, document)) return null
+  // 应用外壳会保留其他会话的缓存页，只在当前会话根节点内取最新轮次。
+  const root = document.querySelector(`[${TRANSCRIPT_TARGET_ATTR}]`)
+    ? findChatGptTranscriptRoot(document, conversation.id) : document
+  if (!root) return null
+  const turns = Array.from(root.querySelectorAll<HTMLElement>(CHATGPT_MESSAGE_TURN_SELECTOR))
+    .filter(element => element.getClientRects().length > 0)
+  const turn = turns.at(-1)
+  if (!turn) return null
+  const messages = Array.from(turn.querySelectorAll<HTMLElement>(
+    '[data-chatgpt-selection-message-id], [data-message-id], [data-message-role][id]'
+  )).filter(element => element.getClientRects().length > 0)
+  const message = messages.at(-1) ?? turn
+  const messageId = message.dataset.chatgptSelectionMessageId?.trim() ||
+    message.dataset.messageId?.trim() || (message.matches('[data-message-role]') ? message.id.trim() : '')
+  if (!messageId) return null
+  // 与原生模型一致：只用服务器持久化的消息 ID 作为来源节点。
+  return { conversationId: conversation.id, scope: conversation.scope, latestNodeId: messageId }
+}
+
+export function isChatGptBranchUnavailable(document: Document): boolean {
+  // 仅认明确的会话错误，不将登录页、空白页或网络超时判断为已删除。
+  return Array.from(document.querySelectorAll(
+    '[role="alert"], [data-testid="conversation-not-found"], [data-testid="conversation-error"]'
+  )).some(element => element.getClientRects().length > 0 &&
+    /conversation (?:not found|does not exist)|unable to load conversation|对话不存在|无法加载(?:此|该)?对话/i
+      .test(element.textContent ?? ''))
+}
 
 // 会话轮次（消息行）
 export const CHATGPT_MESSAGE_TURN_SELECTOR = [
@@ -97,9 +137,32 @@ export const CHATGPT_SEND_BUTTON_SELECTOR = [
   'button[aria-label*="发送"]'
 ].join(', ')
 
+// Cached app-shell pages retain editable DOM. Match the active composer map
+// before accepting visibility; never edit a different conversation's draft.
+export function findChatGptComposer(document: Document, url: string): HTMLElement | null {
+  const conversationId = chatGptConversation(url)?.id
+  for (const selector of CHATGPT_COMPOSER_SELECTOR.split(',').map(value => value.trim())) {
+    for (const element of document.querySelectorAll<HTMLElement>(selector)) {
+      if (element.closest('[data-app-shell-active-page="false"], [hidden], [inert]') || !element.getClientRects().length) continue
+      const owner = element.closest('[data-map-composer-conversation]')?.getAttribute('data-map-composer-conversation')
+      if (owner && owner !== conversationId) {
+        const root = owner.startsWith('local-chatgpt:') && findChatGptTranscriptRoot(document, conversationId ?? null)
+        if (!root || root.getAttribute(TRANSCRIPT_TARGET_ATTR) !== owner) continue
+      }
+      const style = document.defaultView?.getComputedStyle(element)
+      if (style?.visibility === 'hidden' || style?.visibility === 'collapse') continue
+      return element
+    }
+  }
+  return null
+}
+
 export const chatgptAdapter: SiteAdapter = {
   id: 'chatgpt',
   name: 'ChatGPT',
+  findComposer: findChatGptComposer,
+  getBranchSource: getChatGptBranchSource,
+  isBranchUnavailable: isChatGptBranchUnavailable,
   match(url: URL): boolean {
     return url.hostname === 'chatgpt.com'
   },

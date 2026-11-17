@@ -1,36 +1,57 @@
-// ChatGPT 提问导航。只索引已经加载到页面的轮次；官方目录出现时主动让位。
+// ChatGPT 提问导航：优先读取原生完整轮次，官方目录出现时主动让位。
 import type { SiteAdapter } from '@/main/types'
+import { chatGptTranscript, onChatGptRouteChange, requestConversationModel } from '../sites/chatgpt-conversation'
 
 interface PromptNode {
-  turn: HTMLElement
+  turn: HTMLElement | null
   title: string
   key: string
 }
 
 const MIN_PROMPTS = 2
 const MAX_TITLE_LENGTH = 60
-const UPDATE_DELAY_MS = 120
+const UPDATE_DELAY_MS = 150
+const ROOT_CHECK_MS = 1000
+// 跳转时给 ChatGPT 顶部悬浮标题栏留出的空间。
+const JUMP_TOP_OFFSET_PX = 72
 const HOST_ID = 'chatgo-conversation-navigator'
 
 let adapter: SiteAdapter | null = null
 let enabled = false
 let observer: MutationObserver | null = null
+let observedRoot: Element | null = null
 let themeObserver: MutationObserver | null = null
 let updateTimer: number | null = null
+let rootTimer: number | null = null
+let stopRouteWatch: (() => void) | null = null
 let scrollFrame: number | null = null
 let host: HTMLDivElement | null = null
 let shadow: ShadowRoot | null = null
 let prompts: PromptNode[] = []
+let lastMounted: PromptNode[] = []
 let renderedSignature = ''
 let needsIndexUpdate = true
+let route = ''
+let generation = 0
+let updateSequence = 0
+let staleTurns = new WeakMap<Element, string>()
+let nativeModel = false
+let nativeNavigatorShown = false
 let activeIndex = -1
 let activeButtons: HTMLElement[][] = []
 
 function isVisible(element: Element): boolean {
   const rect = element.getBoundingClientRect()
   if (rect.width < 1 || rect.height < 1) return false
+  if (rect.bottom <= 0 || rect.top >= window.innerHeight || rect.right <= 0 || rect.left >= window.innerWidth) return false
   const style = window.getComputedStyle(element)
-  return style.display !== 'none' && style.visibility !== 'hidden'
+  return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) > 0
+}
+
+function userMessageOf(turn: HTMLElement): HTMLElement {
+  const userSelector = adapter?.selectors.userMessage
+  const user = userSelector && (turn.matches(userSelector) ? turn : turn.querySelector<HTMLElement>(userSelector))
+  return user || turn
 }
 
 function collectPrompts(): PromptNode[] {
@@ -40,42 +61,39 @@ function collectPrompts(): PromptNode[] {
 
   const seen = new Set<Element>()
   const result: PromptNode[] = []
-  for (const element of document.querySelectorAll(turnSelector)) {
+  const root = chatGptTranscript(document)
+  if (!root) return []
+  for (const element of root.querySelectorAll(turnSelector)) {
     if (!(element instanceof HTMLElement)) continue
     const user = element.matches(userSelector) ? element : element.querySelector(userSelector)
     if (!user || seen.has(user)) continue
     seen.add(user)
 
-    const text = (user instanceof HTMLElement ? user.innerText || user.textContent : user.textContent) ?? ''
-    const title = text.replace(/\s+/g, ' ').trim().slice(0, MAX_TITLE_LENGTH)
+    // textContent 不触发布局计算；标题只用于展示与比对。
+    const title = (user.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, MAX_TITLE_LENGTH)
     if (!title) continue
     const key = element.getAttribute('data-turn-key')
       ?? element.getAttribute('data-turn-id')
       ?? element.getAttribute('data-testid')
       ?? user.getAttribute('data-message-id')
       ?? String(result.length)
+    if (staleTurns.get(element) === `${key}:${title}`) continue
     result.push({ turn: element, title, key })
   }
   return result
 }
 
-function hasNativeNavigator(items: PromptNode[]): boolean {
+function hasNativeNavigator(): boolean {
   const selector = adapter?.selectors.nativeConversationNavigator
-  if (selector && Array.from(document.querySelectorAll(selector)).some(isVisible)) return true
+  nativeNavigatorShown = Boolean(selector && Array.from(document.querySelectorAll(selector)).some(isVisible))
+  return nativeNavigatorShown
+}
 
-  // 旧版目录可能不带测试属性；用右侧按钮的提问标签补充识别。
-  if (items.length < MIN_PROMPTS) return false
-  const labels = items.map((item) => item.title.slice(0, 16)).filter((label) => label.length >= 8)
-  const matched = new Set<string>()
-  for (const button of document.querySelectorAll('button[title], button[aria-label]')) {
-    const name = `${button.getAttribute('title') ?? ''} ${button.getAttribute('aria-label') ?? ''}`
-    const label = labels.find((candidate) => name.includes(candidate))
-    if (!label || !isVisible(button)) continue
-    if (button.getBoundingClientRect().left < window.innerWidth * 0.6) continue
-    matched.add(label)
-    if (matched.size >= MIN_PROMPTS) return true
-  }
-  return false
+// 低频巡检：对话根节点替换、官方目录出现或消失都在这里发现，避免观察整个文档。
+function inspectPage(): void {
+  watchTranscript()
+  const shown = nativeNavigatorShown
+  if (hasNativeNavigator() !== shown) queueUpdate(true)
 }
 
 function createHost(): void {
@@ -144,13 +162,33 @@ function removeHost(): void {
   activeButtons = []
 }
 
-function jumpTo(index: number): void {
-  const turn = prompts[index]?.turn
+// 把用户提问顶部对齐到滚动容器可视区顶部（扣掉悬浮标题栏）。
+function scrollToPrompt(turn: HTMLElement): void {
+  const target = userMessageOf(turn)
+  const behavior: ScrollBehavior = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
+  const scroller = findScroller(target)
+  const top = target.getBoundingClientRect().top
+  if (scroller) {
+    const offset = top - scroller.getBoundingClientRect().top - JUMP_TOP_OFFSET_PX
+    scroller.scrollTo({ top: scroller.scrollTop + offset, behavior })
+  } else {
+    window.scrollTo({ top: window.scrollY + top - JUMP_TOP_OFFSET_PX, behavior })
+  }
+}
+
+async function jumpTo(index: number): Promise<void> {
+  if (checkRoute()) return
+  const item = prompts[index]
+  if (!item) return
+  const page = route
+  if (nativeModel) {
+    const result = await requestConversationModel(item.key)
+    if (route !== page || location.href !== page) return
+    if (result.jumped) { setActive(index); return }
+  }
+  const turn = collectPrompts().find(candidate => candidate.key === item.key)?.turn
   if (!turn?.isConnected) return
-  turn.scrollIntoView({
-    behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
-    block: 'center'
-  })
+  scrollToPrompt(turn)
   setActive(index)
 }
 
@@ -169,7 +207,7 @@ function render(items: PromptNode[]): void {
   rail.setAttribute('aria-label', 'ChatGo 对话节点导航')
   const panel = document.createElement('nav')
   panel.className = 'panel'
-  panel.setAttribute('aria-label', 'ChatGo 已加载的提问')
+  panel.setAttribute('aria-label', 'ChatGo 对话提问')
   items.forEach((item, index) => {
     const mark = document.createElement('button')
     mark.type = 'button'
@@ -208,14 +246,20 @@ function setActive(index: number): void {
 function updateActive(): void {
   scrollFrame = null
   if (!host || prompts.length === 0) return
-  const first = prompts[0].turn
-  const scroller = findScroller(first)
+  if (checkRoute()) return
+  const firstIndex = prompts.findIndex(item => item.turn?.isConnected)
+  if (firstIndex < 0) return
+  const scroller = findScroller(prompts[firstIndex].turn!)
   const rect = scroller?.getBoundingClientRect()
   const reference = rect ? rect.top + Math.min(rect.height * 0.35, 240) : window.innerHeight * 0.35
-  let active = 0
-  prompts.forEach((item, index) => {
-    if (item.turn.getBoundingClientRect().top <= reference) active = index
-  })
+  // 虚拟列表顶部之前的轮次未挂载：视口在首个已挂载轮次之上时，归属上一条。
+  let active = Math.max(0, firstIndex - 1)
+  for (let index = firstIndex; index < prompts.length; index++) {
+    const turn = prompts[index].turn
+    if (!turn?.isConnected) continue
+    if (turn.getBoundingClientRect().top > reference) break
+    active = index
+  }
   setActive(active)
 }
 
@@ -234,16 +278,28 @@ function scheduleActive(): void {
   scrollFrame = window.requestAnimationFrame(updateActive)
 }
 
-function update(): void {
+async function update(): Promise<void> {
   updateTimer = null
   if (!enabled || adapter?.id !== 'chatgpt') return
+  checkRoute()
+  watchTranscript()
   if (!needsIndexUpdate) {
     scheduleActive()
     return
   }
   needsIndexUpdate = false
-  const items = collectPrompts()
-  if (items.length < MIN_PROMPTS || hasNativeNavigator(items)) {
+  const sequence = ++updateSequence
+  const currentGeneration = generation
+  const page = route
+  const result = await requestConversationModel()
+  if (!enabled || sequence !== updateSequence || currentGeneration !== generation || location.href !== page) return
+  const mounted = collectPrompts()
+  lastMounted = mounted
+  nativeModel = Boolean(result.snapshot)
+  const items: PromptNode[] = result.snapshot
+    ? result.snapshot.prompts.map(item => ({ ...item, turn: mounted.find(node => node.key === item.key)?.turn ?? null }))
+    : mounted
+  if (items.length < MIN_PROMPTS || hasNativeNavigator()) {
     prompts = []
     removeHost()
     return
@@ -260,25 +316,51 @@ function queueUpdate(reindex: boolean): void {
   updateTimer = window.setTimeout(update, UPDATE_DELAY_MS)
 }
 
+function checkRoute(): boolean {
+  if (route === location.href) return false
+  route = location.href
+  generation++
+  for (const item of [...lastMounted, ...prompts]) if (item.turn) staleTurns.set(item.turn, `${item.key}:${item.title}`)
+  lastMounted = []
+  prompts = []
+  nativeModel = false
+  needsIndexUpdate = true
+  removeHost()
+  return true
+}
+
 function scheduleUpdate(): void {
+  checkRoute()
   queueUpdate(true)
 }
 
+// 只有轮次被增删（新提问、虚拟列表换行、切换编辑分支）才需要重建索引；
+// 回复正文的流式更新只影响位置。
 function handleMutations(records: MutationRecord[]): void {
-  const assistantSelector = adapter?.selectors.assistantMessage
+  const turnSelector = adapter?.selectors.messageTurn
   const userSelector = adapter?.selectors.userMessage
-  if (!assistantSelector || !userSelector) { scheduleUpdate(); return }
-  const relevantSelector = [adapter?.selectors.messageTurn, userSelector,
-    adapter?.selectors.nativeConversationNavigator, 'button[title], button[aria-label]'].filter(Boolean).join(', ')
-  // Assistant text/layout changes can move existing questions, but cannot change
-  // their titles. Keep the same update interval and only refresh geometry then.
-  const onlyAssistantContent = records.every((record) => {
-    const element = record.target instanceof Element ? record.target : record.target.parentElement
-    if (!element?.closest(assistantSelector) || element.closest(userSelector)) return false
-    return [...record.addedNodes, ...record.removedNodes].every((node) =>
-      !(node instanceof Element) || (!node.matches(relevantSelector) && !node.querySelector(relevantSelector)))
+  if (!turnSelector || !userSelector) { scheduleUpdate(); return }
+  const relevant = `${turnSelector}, ${userSelector}`
+  const touchesTurns = records.some(record => {
+    const target = record.target instanceof Element ? record.target : record.target.parentElement
+    // 提问被编辑或切换版本时标题会变。
+    if (target?.closest(userSelector)) return true
+    return [...record.addedNodes, ...record.removedNodes].some(node =>
+      node instanceof Element && (node.matches(relevant) || node.querySelector(relevant) !== null))
   })
-  queueUpdate(!onlyAssistantContent)
+  queueUpdate(touchesTurns)
+}
+
+// 观察范围收窄到当前对话根节点；根节点被替换（切换会话、外壳换页）时重新挂载。
+function watchTranscript(): void {
+  const root = chatGptTranscript(document)
+  if (root === observedRoot && root?.isConnected) return
+  observer?.disconnect()
+  observedRoot = root
+  if (!root) return
+  observer ??= new MutationObserver(handleMutations)
+  observer.observe(root, { childList: true, subtree: true })
+  queueUpdate(true)
 }
 
 export const conversationNavigator = {
@@ -289,38 +371,43 @@ export const conversationNavigator = {
       return
     }
     enabled = true
-    observer = new MutationObserver(handleMutations)
-    observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true })
+    route = location.href
+    generation++
+    stopRouteWatch = onChatGptRouteChange(scheduleUpdate)
+    rootTimer = window.setInterval(inspectPage, ROOT_CHECK_MS)
     themeObserver = new MutationObserver(syncTheme)
     themeObserver.observe(document.documentElement, {
       attributes: true,
       attributeFilter: ['class', 'data-theme', 'data-color-mode']
     })
-    window.addEventListener('scroll', scheduleActive, true)
-    window.addEventListener('resize', scheduleUpdate)
-    window.addEventListener('pointerover', scheduleUpdate, true)
-    window.addEventListener('popstate', scheduleUpdate)
-    window.addEventListener('hashchange', scheduleUpdate)
+    window.addEventListener('scroll', scheduleActive, { capture: true, passive: true })
+    window.addEventListener('resize', scheduleActive, { passive: true })
+    watchTranscript()
     scheduleUpdate()
   },
   disable(): void {
     if (!enabled) return
     enabled = false
+    generation++
+    stopRouteWatch?.()
+    stopRouteWatch = null
+    if (rootTimer !== null) window.clearInterval(rootTimer)
+    rootTimer = null
+    staleTurns = new WeakMap()
     adapter = null
     observer?.disconnect()
     observer = null
+    observedRoot = null
     themeObserver?.disconnect()
     themeObserver = null
-    window.removeEventListener('scroll', scheduleActive, true)
-    window.removeEventListener('resize', scheduleUpdate)
-    window.removeEventListener('pointerover', scheduleUpdate, true)
-    window.removeEventListener('popstate', scheduleUpdate)
-    window.removeEventListener('hashchange', scheduleUpdate)
+    window.removeEventListener('scroll', scheduleActive, { capture: true })
+    window.removeEventListener('resize', scheduleActive)
     if (updateTimer !== null) window.clearTimeout(updateTimer)
     if (scrollFrame !== null) window.cancelAnimationFrame(scrollFrame)
     updateTimer = null
     scrollFrame = null
     prompts = []
+    lastMounted = []
     needsIndexUpdate = true
     removeHost()
   }

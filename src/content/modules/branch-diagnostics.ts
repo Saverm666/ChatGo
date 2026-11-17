@@ -21,6 +21,12 @@ export async function beginBranchDiagnostic(): Promise<string | undefined> {
   return id
 }
 
+export async function refreshBranchDiagnostics(): Promise<void> {
+  if (location.hostname !== 'gemini.google.com') return
+  const result = await sendRuntimeMessage<DiagnosticState>({ type: 'BRANCH_DIAGNOSTIC', action: 'report' })
+  active = result.ok && result.data?.enabled === true
+}
+
 export function markBranchStartup(stage: string): void {
   const at = performance.timeOrigin + performance.now()
   void ready.then(() => markBranchDiagnostic(pageId, stage, undefined, at))

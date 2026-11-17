@@ -42,13 +42,18 @@ export function getPromptCategory(prompt: SavedPrompt): string {
 }
 
 export function sortPrompts(prompts: SavedPrompt[]): SavedPrompt[] {
-  return [...prompts].sort((a, b) => {
-    const pinned = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))
-    if (pinned !== 0) return pinned
-    const used = (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0)
-    if (used !== 0) return used
-    return (b.updatedAt ?? 0) - (a.updatedAt ?? 0)
-  })
+  return prompts
+    .map((prompt, index) => ({ prompt, index }))
+    .sort((a, b) => {
+      const pinned = Number(Boolean(b.prompt.pinned)) - Number(Boolean(a.prompt.pinned))
+      if (pinned !== 0) return pinned
+      // 置顶提示词保持原有顺序，使用次数只影响未置顶提示词
+      if (a.prompt.pinned) return a.index - b.index
+      const used = (b.prompt.lastUsedAt ?? 0) - (a.prompt.lastUsedAt ?? 0)
+      if (used !== 0) return used
+      return (b.prompt.updatedAt ?? 0) - (a.prompt.updatedAt ?? 0)
+    })
+    .map((entry) => entry.prompt)
 }
 
 export function filterPrompts(prompts: SavedPrompt[], keyword: string, category: string): SavedPrompt[] {
